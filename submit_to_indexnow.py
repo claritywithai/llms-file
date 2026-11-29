@@ -3,29 +3,47 @@ submit_to_indexnow.py
 
 Checks the sitemap.xml of claritywithai.org for URLs, compares against a
 list of URLs already submitted (stored in indexnow-seen-urls.json in this
-repo), and submits any new ones to the IndexNow API so Bing, Yandex, and
-other participating search engines crawl them immediately instead of
-waiting for their normal crawl schedule.
+repo), and submits any new ones to the IndexNow API ONE BY ONE so Bing,
+Yandex, and other participating search engines crawl them immediately.
 
+Bulk POST submissions triggered HTTP 429 (rate limit) and failed every run,
+so this version submits one URL per GET request with a pause between
+requests, saves progress after each accepted URL, and stops cleanly on
+429 (remaining URLs retry next run). Exit code 1 only on a key problem
+(HTTP 403 or key-file mismatch).
+
+The IndexNow key is fetched at runtime from the source-of-truth Worker
+file (claritywithai/indexnow-worker) and is never printed or stored here.
 Run inside GitHub Actions via the submit-to-indexnow.yml workflow.
 """
 
 import json
 import os
+import re
 import sys
+import time
+import urllib.parse
 import xml.etree.ElementTree as ET
+
 import requests
 
-SITEMAP_URL = os.environ.get("SITEMAP_URL", "https://claritywithai.org/sitemap.xml")
+SITEMAP_URL = os.environ.get("SITEMAP_URL", "https://www.claritywithai.org/sitemap.xml")
 HOST = os.environ.get("HOST", "www.claritywithai.org")
-INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
-KEY_LOCATION = os.environ.get(
-    "KEY_LOCATION", f"https://files.claritywithai.org/{INDEXNOW_KEY}.txt"
-)
 SEEN_URLS_FILE = os.environ.get("SEEN_URLS_FILE", "indexnow-seen-urls.json")
+WORKER_RAW_URL = "https://raw.githubusercontent.com/claritywithai/indexnow-worker/main/src/index.js"
 INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow"
+PAUSE_SECONDS = 5
 
 NAMESPACE = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+
+def fetch_key() -> str:
+    resp = requests.get(WORKER_RAW_URL, timeout=30)
+    resp.raise_for_status()
+    m = re.search(r'INDEXNOW_KEY\s*=\s*"([0-9a-f]{32})"', resp.text)
+    if not m:
+        raise RuntimeError("Could not find a 32-char key in the worker file.")
+    return m.group(1)
 
 
 def fetch_sitemap_urls(sitemap_url: str) -> list[str]:
@@ -44,8 +62,7 @@ def fetch_sitemap_urls(sitemap_url: str) -> list[str]:
                 print(f"Warning: could not fetch sub-sitemap {sub_url}: {e}")
         return urls
 
-    url_entries = root.findall("sm:url/sm:loc", NAMESPACE)
-    for entry in url_entries:
+    for entry in root.findall("sm:url/sm:loc", NAMESPACE):
         urls.append(entry.text.strip())
     return urls
 
@@ -65,34 +82,24 @@ def save_seen_urls(path: str, urls: set[str]) -> None:
         json.dump(sorted(urls), f, indent=2)
 
 
-def submit_to_indexnow(urls: list[str]) -> bool:
-    if not INDEXNOW_KEY:
-        print("Error: INDEXNOW_KEY is not set.")
-        return False
-
-    payload = {
-        "host": HOST,
-        "key": INDEXNOW_KEY,
-        "keyLocation": KEY_LOCATION,
-        "urlList": urls,
-    }
-
-    resp = requests.post(
-        INDEXNOW_ENDPOINT,
-        json=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        timeout=30,
-    )
-
-    print(f"IndexNow response: {resp.status_code}")
-    if resp.text:
-        print(resp.text)
-
-    # IndexNow returns 200 or 202 on success
-    return resp.status_code in (200, 202)
-
-
 def main():
+    try:
+        key = fetch_key()
+    except Exception as e:
+        print(f"Error fetching IndexNow key: {e}")
+        sys.exit(1)
+
+    # Pre-flight: the key file on the site must serve the same key.
+    try:
+        key_resp = requests.get(f"https://{HOST}/{key}.txt", timeout=30)
+        key_ok = key_resp.status_code == 200 and key_resp.text.strip() == key
+    except requests.RequestException:
+        key_ok = False
+    print("Key file on site matches worker key:", key_ok)
+    if not key_ok:
+        print("Key file mismatch. Stopping before any submission.")
+        sys.exit(1)
+
     print(f"Fetching sitemap: {SITEMAP_URL}")
     try:
         all_urls = set(fetch_sitemap_urls(SITEMAP_URL))
@@ -101,25 +108,42 @@ def main():
         sys.exit(1)
 
     seen_urls = load_seen_urls(SEEN_URLS_FILE)
-    new_urls = list(all_urls - seen_urls)
+    new_urls = sorted(all_urls - seen_urls)
 
     if not new_urls:
         print("No new URLs found. Nothing to submit to IndexNow.")
         return
 
-    print(f"Found {len(new_urls)} new URL(s). Submitting to IndexNow...")
-    for url in new_urls:
-        print(f"  + {url}")
+    print(f"Found {len(new_urls)} new URL(s). Submitting one by one...")
 
-    success = submit_to_indexnow(new_urls)
+    accepted = 0
+    for i, url in enumerate(new_urls, start=1):
+        params = urllib.parse.urlencode({"url": url, "key": key})
+        try:
+            resp = requests.get(f"{INDEXNOW_ENDPOINT}?{params}", timeout=30)
+            status = resp.status_code
+        except requests.RequestException as e:
+            status = f"ERROR {type(e).__name__}"
+        print(f"[{i}/{len(new_urls)}] {status} {url}")
 
-    if success:
-        seen_urls.update(new_urls)
-        save_seen_urls(SEEN_URLS_FILE, seen_urls)
-        print("Successfully submitted and updated seen-urls record.")
-    else:
-        print("Submission failed — not updating seen-urls record, will retry next run.")
-        sys.exit(1)
+        if status in (200, 202):
+            accepted += 1
+            seen_urls.add(url)
+            save_seen_urls(SEEN_URLS_FILE, seen_urls)
+        elif status == 403:
+            print("HTTP 403: key problem. Stopping.")
+            sys.exit(1)
+        elif status == 429:
+            print("HTTP 429: rate limited. Progress saved; remaining URLs retry next run.")
+            break
+        else:
+            print(f"Unexpected status {status}. Stopping; progress saved.")
+            break
+
+        if i < len(new_urls):
+            time.sleep(PAUSE_SECONDS)
+
+    print(f"Accepted: {accepted} of {len(new_urls)} new URL(s). Seen-urls record updated.")
 
 
 if __name__ == "__main__":
