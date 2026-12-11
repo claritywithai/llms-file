@@ -33,6 +33,7 @@ SEEN_URLS_FILE = os.environ.get("SEEN_URLS_FILE", "indexnow-seen-urls.json")
 WORKER_RAW_URL = "https://raw.githubusercontent.com/claritywithai/indexnow-worker/main/src/index.js"
 INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow"
 PAUSE_SECONDS = 5
+MAX_PER_RUN = 30  # seen record was never committed; avoid 429 bursts, rest next run
 
 NAMESPACE = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
@@ -114,7 +115,9 @@ def main():
         print("No new URLs found. Nothing to submit to IndexNow.")
         return
 
-    print(f"Found {len(new_urls)} new URL(s). Submitting one by one...")
+    total_new = len(new_urls)
+    new_urls = new_urls[:MAX_PER_RUN]
+    print(f"Found {total_new} new URL(s); submitting {len(new_urls)} this run, one by one...")
 
     accepted = 0
     for i, url in enumerate(new_urls, start=1):
