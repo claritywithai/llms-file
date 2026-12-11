@@ -87,6 +87,20 @@ def submit_to_bing(urls: list[str]) -> bool:
     return resp.status_code == 200
 
 
+def daily_quota():
+    """Remaining Bing URL-submission quota, or None if it cannot be read."""
+    try:
+        resp = requests.get(
+            "https://ssl.bing.com/webmaster/api.svc/json/GetUrlSubmissionQuota",
+            params={"siteUrl": SITE_URL, "apikey": BING_API_KEY}, timeout=30)
+        print(f"Bing quota check: {resp.status_code} {resp.text[:300]}")
+        d = resp.json().get("d", {})
+        return min(int(d["DailyQuota"]), int(d["MonthlyQuota"]))
+    except Exception as e:
+        print(f"Quota check failed ({type(e).__name__}); using a safe cap.")
+        return None
+
+
 def main():
     print(f"Fetching sitemap: {SITEMAP_URL}")
     try:
@@ -102,8 +116,19 @@ def main():
         print("No new URLs found. Nothing to submit to Bing.")
         return
 
-    # Bing allows up to 10,000 URLs per batch submission; chunk just in case.
-    print(f"Found {len(new_urls)} new URL(s). Submitting to Bing...")
+    if not BING_API_KEY:
+        print("Error: BING_API_KEY secret is not set in this repo.")
+        sys.exit(1)
+    # The seen record was never committed (untracked file + git diff), so
+    # every run resubmitted the whole sitemap and Bing rejected it over
+    # quota. Submit only what today's quota allows; the rest next run.
+    quota = daily_quota()
+    cap = 10 if quota is None else quota
+    if cap <= 0:
+        print("Bing quota exhausted for today; nothing submitted, retry tomorrow.")
+        return
+    new_urls = sorted(new_urls)[:cap]
+    print(f"Submitting {len(new_urls)} URL(s) to Bing (cap {cap})...")
     for url in new_urls:
         print(f"  + {url}")
 
