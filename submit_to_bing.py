@@ -110,7 +110,7 @@ def main():
         sys.exit(1)
 
     seen_urls = load_seen_urls(SEEN_URLS_FILE)
-    new_urls = list(all_urls - seen_urls)
+    new_urls = sorted(all_urls - seen_urls)[:50]  # cap per run: Bing daily quota; rest retry next run
 
     if not new_urls:
         print("No new URLs found. Nothing to submit to Bing.")
